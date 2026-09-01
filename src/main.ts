@@ -4,7 +4,84 @@ import * as cache from '@actions/cache';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { spawn, execSync } from 'child_process';
+import type { Readable } from 'stream';
 import { Storage as GoogleCloudStorage } from '@google-cloud/storage';
+import { parseDeleteOldCachesMode } from './delete-old-caches.js';
+
+type GcpCompression = 'zstd' | 'gzip';
+
+interface StreamRestoreOptions {
+    inStream: Readable;
+    useZstd: boolean;
+    cwd: string;
+}
+
+function getErrorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+function isZstdAvailable(): boolean {
+    try {
+        execSync('zstd --version', { stdio: 'ignore' });
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function parseGcpCompressionInput(inputVal: string): GcpCompression {
+    if (!inputVal || inputVal.trim() === '') {
+        return 'zstd';
+    }
+    const val = inputVal.trim().toLowerCase();
+    if (val === 'zstd' || val === 'gzip') {
+        return val;
+    }
+    throw new Error(`Invalid compression value for input 'gcp-compression': '${inputVal}'. Expected 'zstd' or 'gzip'.`);
+}
+
+function streamRestore({ inStream, useZstd, cwd }: StreamRestoreOptions): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+        const decompressCmd = useZstd ? 'zstd' : 'gzip';
+        const decompressArgs = useZstd ? ['-d', '-c'] : ['-d', '-c'];
+        const decompressProc = spawn(decompressCmd, decompressArgs, { stdio: ['pipe', 'pipe', 'inherit'] });
+
+        const tarProc = spawn('tar', ['-xf', '-'], { cwd, stdio: ['pipe', 'inherit', 'inherit'] });
+
+        let errorOccurred = false;
+        const onError = (err: Error): void => {
+            if (!errorOccurred) {
+                errorOccurred = true;
+                inStream.destroy();
+                decompressProc.kill();
+                tarProc.kill();
+                reject(err);
+            }
+        };
+
+        inStream.on('error', onError);
+        decompressProc.on('error', onError);
+        tarProc.on('error', onError);
+
+        decompressProc.on('close', (code) => {
+            if (code !== 0 && !errorOccurred) {
+                onError(new Error(`${decompressCmd} process failed with exit code ${code}`));
+            }
+        });
+
+        tarProc.on('close', (code) => {
+            if (code === 0) {
+                if (!errorOccurred) resolve();
+            } else if (!errorOccurred) {
+                onError(new Error(`tar extraction failed with exit code ${code}`));
+            }
+        });
+
+        inStream.pipe(decompressProc.stdin);
+        decompressProc.stdout.pipe(tarProc.stdin);
+    });
+}
 
 async function run() {
     try {
@@ -18,10 +95,16 @@ async function run() {
         const cacheCompiled = core.getInput('cache-compiled') === 'true';
         const cacheScratchspaces = core.getInput('cache-scratchspaces') === 'true';
         const cacheLogs = core.getInput('cache-logs') === 'true';
-        const deleteOldCaches = core.getInput('delete-old-caches');
+        const deleteOldCachesMode = parseDeleteOldCachesMode(core.getInput('delete-old-caches'));
         const token = core.getInput('token');
         const saveAlways = core.getInput('save-always') === 'true';
         const gcpBucket = core.getInput('gcp-bucket');
+        const gcpCompression = parseGcpCompressionInput(core.getInput('gcp-compression'));
+        const keyPrefix = core.getInput('key-prefix');
+
+        if (gcpBucket && gcpCompression === 'zstd' && !isZstdAvailable()) {
+            throw new Error("zstd is not available on this runner. Please install zstd or set `gcp-compression: 'gzip'` to use gzip compression.");
+        }
 
         // Determine depot path
         let depotPath;
@@ -101,25 +184,25 @@ async function run() {
         if (includeMatrix && matrixJson !== 'null') {
             try {
                 const matrix = JSON.parse(matrixJson);
-                const flattenPaths = (obj, prefix = '') => {
-                    const result = [];
+                const flattenPaths = (obj: Record<string, unknown>, prefix = ''): string[] => {
+                    const result: string[] = [];
                     for (const [key, value] of Object.entries(obj)) {
                         const newKey = prefix ? `${prefix}-${key}` : key;
                         if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-                            result.push(...flattenPaths(value, newKey));
+                            result.push(...flattenPaths(value as Record<string, unknown>, newKey));
                         } else {
                             result.push(`${newKey}=${value}`);
                         }
                     }
                     return result;
                 };
-                matrixKey = flattenPaths(matrix).join(';') + ';';
+                matrixKey = flattenPaths(matrix as Record<string, unknown>).join(';') + ';';
             } catch (e) {
                 core.debug(`Failed to parse matrix JSON: ${e}`);
             }
         }
 
-        let restoreKey = `${cacheName};os=${runnerOS};${matrixKey}`;
+        let restoreKey = `${keyPrefix}${cacheName};os=${runnerOS};${matrixKey}`;
         // URL encode restricted characters
         restoreKey = restoreKey.replace(/,/g, '%2C');
 
@@ -141,53 +224,54 @@ async function run() {
         core.saveState('restore-key', restoreKey);
         core.saveState('depot', depotPath);
         core.saveState('cache-registries', cacheRegistries.toString());
-        core.saveState('delete-old-caches', deleteOldCaches);
+        core.saveState('delete-old-caches', deleteOldCachesMode);
         core.saveState('token', token);
         core.saveState('save-always', saveAlways.toString());
         core.saveState('repository', repository);
         core.saveState('ref', ref);
         core.saveState('default-branch', defaultBranch);
         core.saveState('gcp-bucket', gcpBucket);
+        core.saveState('gcp-compression', gcpCompression);
 
         // Restore cache
         let cacheHit = '';
         if (cachePaths.length > 0) {
             if (gcpBucket) {
                 try {
-                    const tarPath = process.platform === 'win32'
-                        ? `${process.env.RUNNER_TEMP || 'C:\\Windows\\Temp'}\\cache.tar.gz`
-                        : `${process.env.RUNNER_TEMP || '/tmp'}/cache.tar.gz`;
-
                     const storage = new GoogleCloudStorage();
                     const bucket = storage.bucket(gcpBucket);
+                    const useZstd = gcpCompression === 'zstd';
+                    const ext = useZstd ? '.tar.zst' : '.tar.gz';
                     let restoredKey = '';
 
-                    const exactFile = bucket.file(`${key}.tar.gz`);
+                    const exactFile = bucket.file(`${key}${ext}`);
                     const [exactExists] = await exactFile.exists();
 
+                    let fileToStream = null;
                     if (exactExists) {
-                        await exactFile.download({ destination: tarPath });
+                        fileToStream = exactFile;
                         restoredKey = key;
                     } else {
-                        const restoreFile = bucket.file(`${restoreKey}.tar.gz`);
+                        const restoreFile = bucket.file(`${restoreKey}${ext}`);
                         const [restoreExists] = await restoreFile.exists();
                         if (restoreExists) {
-                            await restoreFile.download({ destination: tarPath });
+                            fileToStream = restoreFile;
                             restoredKey = restoreKey;
                         }
                     }
 
-                    if (restoredKey) {
+                    if (restoredKey && fileToStream) {
                         cacheHit = restoredKey === key ? 'true' : '';
                         core.info(`Cache restored from GCS key: ${restoredKey}`);
                         core.saveState('cache-matched-key', restoredKey);
                         const cwd = process.platform === 'win32' ? depotPath.split(':')[0] + ':/' : '/';
-                        await exec.exec('tar', ['-zxf', tarPath], { cwd: cwd });
+                        const inStream = fileToStream.createReadStream();
+                        await streamRestore({ inStream, useZstd, cwd });
                     } else {
                         core.info('No cache found in GCS');
                     }
                 } catch (error) {
-                    core.warning(`Failed to restore cache from GCS: ${error.message}`);
+                    core.warning(`Failed to restore cache from GCS: ${getErrorMessage(error)}`);
                 }
             } else {
                 try {
@@ -200,7 +284,7 @@ async function run() {
                         core.info('No cache found');
                     }
                 } catch (error) {
-                    core.warning(`Failed to restore cache: ${error.message}`);
+                    core.warning(`Failed to restore cache: ${getErrorMessage(error)}`);
                 }
             }
         }
@@ -235,7 +319,7 @@ async function run() {
                 try {
                     await exec.exec('julia', ['-e', 'import Pkg; isdefined(Pkg, :Registry) && Pkg.Registry.update();']);
                 } catch (error) {
-                    core.warning(`Failed to update registries: ${error.message}`);
+                    core.warning(`Failed to update registries: ${getErrorMessage(error)}`);
                 }
             } else {
                 core.info('Registries directory does not exist or is empty. Skipping registry update');
@@ -243,7 +327,7 @@ async function run() {
         }
 
     } catch (error) {
-        core.setFailed(error.message);
+        core.setFailed(getErrorMessage(error));
     }
 }
 
